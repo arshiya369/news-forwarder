@@ -12,9 +12,13 @@ concurrency:
   group: forward-news
   cancel-in-progress: false
 
+permissions:
+  contents: write
+
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,22 +26,59 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
 
-      - name: Restore state
+      - name: Restore legacy cached state (bootstrap only)
+        if: hashFiles('state.json') == ''
         uses: actions/cache/restore@v4
         with:
           path: state.json
-          key: state-${{ github.run_id }}
+          key: legacy-state-${{ github.run_id }}
           restore-keys: state-
 
-      - run: python main.py
+      - run: python -u main.py
         env:
           TG_CHANNEL: ${{ secrets.TG_CHANNEL }}
           BALE_TOKEN: ${{ secrets.BALE_TOKEN }}
           BALE_CHAT_ID: ${{ secrets.BALE_CHAT_ID }}
           BACKFILL: ${{ github.event.inputs.backfill }}
 
-      - name: Save state
-        uses: actions/cache/save@v4
-        with:
-          path: state.json
-          key: state-${{ github.run_id }}
+      - name: Commit state
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Heartbeat: keep the repository active so GitHub never disables the
+          # scheduled workflow after 60 days without commits.
+          stamp="$(cat .heartbeat 2>/dev/null || true)"
+          now="$(date +%s)"
+          old="$(date -d "$stamp" +%s 2>/dev/null || echo 0)"
+          if [ -z "$stamp" ] || [ $((now - old)) -ge 1209600 ]; then
+            date -u +"%Y-%m-%dT%H:%M:%SZ" > .heartbeat
+          fi
+
+          git add .heartbeat
+          if [ -f state.json ]; then git add state.json; fi
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          if git diff --cached --quiet -- state.json; then
+            msg="chore: keep workflow alive"
+          else
+            msg="chore: update state"
+          fi
+          git commit -m "$msg"
+
+          for i in 1 2 3 4 5; do
+            if ! git pull --rebase -X ours; then
+              git rebase --abort 2>/dev/null || true
+              sleep 5
+              continue
+            fi
+            if git push; then
+              echo "Pushed: $msg"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Failed to push changes after 5 attempts"
+          exit 1

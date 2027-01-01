@@ -17,13 +17,15 @@
 
 ---
 
-## 📌 Overview
+## Overview
 
-`news-forwarder` is a lightweight bridge between public Telegram channels and [Bale](https://bale.ai/) messenger. Every 10 minutes a GitHub Actions job scrapes the public channel pages, compares each post ID against the last forwarded ID stored in `state.json`, and sends only new text posts through the Bale Bot API. State is persisted with the GitHub Actions cache, so the workflow needs no database or always-on host.
+`news-forwarder` is a lightweight bridge between public Telegram channels and [Bale](https://bale.ai/) messenger. On every run a GitHub Actions job scrapes the public channel pages, compares each post ID against the last forwarded ID stored in `state.json`, and sends only new text posts through the Bale Bot API.
+
+`state.json` is **committed back to this repository** after every change, so the last-seen position survives cache eviction, workflow outages and long periods without runs. The same commit step also refreshes a `.heartbeat` file every two weeks, which keeps repository activity going so GitHub never disables the scheduled workflow after 60 days of inactivity.
 
 ---
 
-## ⚙️ How it works
+## How it works
 
 ```mermaid
 flowchart LR
@@ -31,32 +33,41 @@ flowchart LR
     B --> C[Compare IDs with state.json]
     C --> D[New posts only]
     D --> E[Bale Bot API sendMessage]
-    E --> F[Cache updated state.json]
+    E --> F[Commit state.json + .heartbeat to the repo]
 ```
 
 ### Features
 
-- ⏰ Polls every **10 minutes** via GitHub Actions (`cron: "*/10 * * * *"`)
+- ⏰ Polls every **10 minutes** via GitHub Actions (`cron: "*/10 * * * *"`), and can be triggered externally (for example by a cron-job.org job calling `workflow_dispatch`) because GitHub's own cron is best-effort
 - 🆔 Deduplicates by Telegram `data-post` ID — each post is forwarded once
-- 🧠 Persistent last-seen state via GitHub Actions cache (`actions/cache`)
+- 🧠 Durable last-seen state in `state.json`, versioned in this repository
+- 🛡️ Network failures are retried; a failed Bale send never marks the post as delivered, so it is retried on the next run
+- 💓 Automatic `.heartbeat` commit every 14 days keeps the scheduled workflow from being disabled after 60 days without repo activity
 - 🔐 All channel names, bot token and chat ID live in **repository secrets**, never in code
 - 🔧 Manual `workflow_dispatch` with an optional `backfill` input to resend the latest N posts
-- 🚦 `concurrency` guard prevents overlapping runs
+- 🚦 `concurrency` guard prevents overlapping runs; pushes are retried after a rebase if `main` moved
 
 ---
 
-## 🔑 Configuration (GitHub Secrets)
+## Configuration (GitHub Secrets)
 
 | Secret | Required | Description |
 | :--- | :---: | :--- |
 | `TG_CHANNEL` | ✅ | Comma-separated public Telegram channel usernames (without `@`) |
 | `BALE_TOKEN` | ✅ | Bale bot token from `@BotFather` |
 | `BALE_CHAT_ID` | ✅ | Target Bale chat / channel ID |
-| `BACKFILL` | — | Optional number of latest posts to resend on a manual dispatch |
+
+The optional `backfill` value is a `workflow_dispatch` **input** (not a secret):
+
+```bash
+gh workflow run forward.yml -f backfill=3
+```
+
+Or run it from the **Actions → Forward News → Run workflow** button.
 
 ---
 
-## 🚀 Run Locally
+## Run Locally
 
 ```bash
 git clone https://github.com/arshiya369/news-forwarder.git
@@ -70,29 +81,35 @@ export BALE_CHAT_ID="your-chat-id"
 python main.py
 ```
 
-> **Note:** `last_id.txt` is a leftover placeholder; the active state file used by `main.py` and the workflow cache is `state.json` (created on first run).
+> **Note:** `last_id.txt` is an unused leftover placeholder; the active state file is `state.json` (created on first run and updated in place).
 
 To resend the latest 3 posts once: `BACKFILL=3 python main.py`.
 
 ---
 
-## 📁 Project Structure
+## Project Structure
 
 ```text
 .
 ├── main.py                     # Scraper, state handling and Bale sender
 ├── requirements.txt
+├── state.json                  # Last forwarded post ID per channel (auto-committed)
+├── .heartbeat                  # Timestamp of the last keep-alive commit (auto-committed)
+├── .gitignore
 └── .github/workflows/forward.yml
 ```
 
 ### Implementation notes
 
 - Messages are prefixed with `📢 <channel>` and truncated to Bale's 4000-character limit.
-- Only posts with non-empty text are forwarded (media-only posts are skipped but still advance the last-seen ID).
-- Each channel is processed in its own `try/except`, so one failing channel does not stop the others; state is saved after every channel.
+- Telegram fetches and Bale sends are retried up to 3 times with backoff.
+- Only posts with non-empty text are forwarded; media-only posts are skipped but still advance the last-seen ID.
+- Each channel is processed in its own `try/except`, so one failing channel does not stop the others; state is saved after every delivered post. If every channel fails, the job exits non-zero so the failure is visible in Actions.
+- On the very first run for a channel the state is initialised to the newest post, so the bot does not spam the whole channel history.
+- **One-time migration:** the first run after the switch to repo-stored state restores the old `actions/cache` state (`restore-keys: state-`) if `state.json` is not yet in the repository, so no posts are skipped. After that, the cache is no longer used.
 
 ---
 
-## 📜 License
+## License
 
 See the repository license or [MIT](https://opensource.org/license/mit).
